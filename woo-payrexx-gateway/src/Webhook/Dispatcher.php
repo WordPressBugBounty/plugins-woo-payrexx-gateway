@@ -3,10 +3,12 @@
 namespace PayrexxPaymentGateway\Webhook;
 
 use Exception;
+use Payrexx\Models\Response\Gateway;
 use Payrexx\Models\Response\Transaction;
 
 use PayrexxPaymentGateway\Service\OrderService;
 use PayrexxPaymentGateway\Service\PayrexxApiService;
+use PayrexxPaymentGateway\Util\AmountUtil;
 use PayrexxPaymentGateway\Util\StatusUtil;
 use Throwable;
 
@@ -14,6 +16,7 @@ class Dispatcher
 {
     const BRAND_BANK_TRANSFER = 'bank-transfer';
     const PSP_NATIVE = 'Native_PSP';
+    const CANCELLING_STATUSES = [Transaction::CANCELLED, Transaction::EXPIRED, Transaction::DECLINED, Transaction::ERROR];
 
     /**
      * @var PayrexxApiService
@@ -67,7 +70,7 @@ class Dispatcher
             // transaction we fetch with our own API credentials, never from $_REQUEST.
             // Taken from the request they only prove that some confirmed transaction
             // exists somewhere, which lets a replay bind a real payment to a foreign order.
-            $transaction = $this->payrexx_api_service->getPayrexxTransaction((int) $resp['transaction']['id']);
+            $transaction = $this->payrexx_api_service->getPayrexxTransaction((int)$resp['transaction']['id']);
 
             if (!$transaction) {
                 throw new Exception('Fraudulent request: transaction not found');
@@ -88,10 +91,8 @@ class Dispatcher
             // transaction type.
             $order_id = $transaction->getReferenceId() ?? '';
             if ($order_id === '') {
-                $order_id = (string) ($invoice['referenceId'] ?? '');
+                $order_id = (string)($invoice['referenceId'] ?? '');
             }
-
-            $gateway_id = (string) ($invoice['paymentRequestId'] ?? '');
 
             if (empty($order_id)) {
                 $this->send_response('Webhook data incomplete');
@@ -130,7 +131,7 @@ class Dispatcher
                 // Payment method change > $order_id is a subscriptionId and must be overwritten
                 // Subscription renewal > $order_id is from an old order and must be overwritten
                 $firstSubscription = reset($subscriptions);
-                $order_id = $firstSubscription->get_last_order( 'ids', 'any' );
+                $order_id = $firstSubscription->get_last_order('ids', 'any');
 
                 // The request's preAuthorizationId must not be persisted: Response\Transaction
                 // has no such field, so it cannot be corroborated against Payrexx, and
@@ -161,25 +162,35 @@ class Dispatcher
             $orderTotal = round(floatval($order->get_total('edit')), 2);
             $newTransactionStatus = $transaction->getStatus();
 
+            // GET /Transaction strips invoice.paymentRequestId, so the gateway is taken from the order meta the
+            // shop wrote itself and only trusted if it actually contains the fetched transaction.
+            $orderGateway = $this->fetchOrderGateway($order);
+            $isOrderGatewayTransaction = $orderGateway !== null
+                && $this->isTransactionOfGateway($orderGateway, $transaction);
+
             // A confirmed transaction can also be a partial payment (with bank transfer).
             // Therefore the new correct status must be determined.
             if (in_array($newTransactionStatus, [Transaction::CONFIRMED, Transaction::REFUNDED, Transaction::PARTIALLY_REFUNDED])) {
-                if ($gateway_id !== '') {
-                    $gateway = $this->payrexx_api_service->getPayrexxGateway($gateway_id);
-                    $confirmedAmount = StatusUtil::getAmountByStatusAndGateway($gateway, [Transaction::CONFIRMED]);
-                    $refundedAmount = StatusUtil::getAmountByStatusAndGateway($gateway, [Transaction::PARTIALLY_REFUNDED, Transaction::REFUNDED]);
-
-                    $newTransactionStatus = StatusUtil::determineNewOrderStatus($orderTotal, $confirmedAmount, $refundedAmount);
+                $confirmedAmount = null;
+                $refundedAmount = 0.0;
+                if ($isOrderGatewayTransaction) {
+                    $confirmedAmount = StatusUtil::getAmountByStatusAndGateway($orderGateway, [Transaction::CONFIRMED]);
+                    $refundedAmount = StatusUtil::getAmountByStatusAndGateway($orderGateway, [Transaction::PARTIALLY_REFUNDED, Transaction::REFUNDED]);
                 } elseif ($newTransactionStatus === Transaction::CONFIRMED) {
                     // A transaction charged directly against a pre-authorization carries no
                     // gateway, so getPayrexxGateway('') would throw and the renewal would never
                     // settle. The reconciliation must not be skipped either - that was the
                     // second half of the bypass - so the transaction's own amount is used.
                     // getAmount() is in cents, mirroring createPayrexxGateway()'s setAmount().
-                    $transactionAmount = round(($transaction->getAmount()) / 100, 2);
+                    $confirmedAmount = round(($transaction->getAmount()) / 100, 2);
+                }
 
-                    if (abs($transactionAmount - $orderTotal) >= 0.005) {
-                        $newTransactionStatus = Transaction::WAITING;
+                if ($confirmedAmount !== null) {
+                    $newTransactionStatus = StatusUtil::determineNewOrderStatus($orderTotal, $confirmedAmount, $refundedAmount);
+
+                    // Only for a plain payment: after a refund the amounts differ by design.
+                    if ($transaction->getStatus() === Transaction::CONFIRMED && AmountUtil::toCents($refundedAmount) === 0) {
+                        $this->note_amount_mismatch($order, $orderTotal, $confirmedAmount, $newTransactionStatus === Transaction::CONFIRMED);
                     }
                 }
             }
@@ -196,6 +207,22 @@ class Dispatcher
                 $newTransactionStatus = Transaction::CONFIRMED;
             }
 
+            // WooCommerce reuses a pending order across checkouts, so a stale transaction may arrive after the
+            // order was re-paid another way. Only statuses that would cancel or fail the order are ignored, and
+            // only after the remapping above, so a late payment still settles the order.
+            if (in_array($newTransactionStatus, self::CANCELLING_STATUSES, true)
+                && empty($subscriptions)
+                && $order->get_type() === 'shop_order'
+            ) {
+                if (!$this->order_service->isPayrexxOrder($order)) {
+                    $this->send_response('Order is no longer paid via Payrexx, nothing to process');
+                }
+                // Without a stored or fetchable gateway there is nothing to compare against.
+                if ($orderGateway !== null && !$isOrderGatewayTransaction) {
+                    $this->send_response('Transaction belongs to a previous gateway of this order, nothing to process');
+                }
+            }
+
             $transactionUuid = $transaction->getUuid();
             $this->order_service->handleTransactionStatus($order, $subscriptions, $newTransactionStatus, $transactionUuid, $preAuthId);
             $this->send_response('Success: Processed webhook response');
@@ -205,6 +232,82 @@ class Dispatcher
             // API response missing uuid or id raises an \Error rather than an \Exception.
             throw new Exception('Error: ' . $e->getMessage());
         }
+    }
+
+    /**
+     * Leaves a note on the order when the confirmed amount and the order total differ,
+     * so the merchant sees why an order was marked paid anyway or stayed on hold (PP-20828).
+     * Not logged as a warning: a partial bank transfer payment is a regular case.
+     *
+     * @param \WC_Order $order woocommerce order.
+     * @param float $orderTotal order total.
+     * @param float $paidAmount confirmed amount.
+     * @param bool $paid whether the order is treated as paid.
+     */
+    private function note_amount_mismatch($order, float $orderTotal, float $paidAmount, bool $paid): void
+    {
+        $differenceCents = AmountUtil::toCents($paidAmount) - AmountUtil::toCents($orderTotal);
+        if ($differenceCents === 0) {
+            return;
+        }
+
+        $currency = $order->get_currency();
+        $amounts = sprintf(
+            '%s %s (order total %s %s, difference %+.2f)',
+            $currency,
+            number_format($paidAmount, 2, '.', ''),
+            $currency,
+            number_format($orderTotal, 2, '.', ''),
+            $differenceCents / 100
+        );
+
+        $note = $paid
+            ? 'Payrexx: confirmed payment of ' . $amounts . ' - order treated as paid.'
+            : 'Payrexx: confirmed payment of ' . $amounts . ' does not cover the order - left on hold, please check.';
+
+        // Retried or duplicate webhooks must not repeat the same note.
+        foreach (wc_get_order_notes(['order_id' => $order->get_id(), 'type' => 'internal']) as $existing) {
+            if ($existing->content === $note) {
+                return;
+            }
+        }
+        $order->add_order_note($note);
+    }
+
+    /**
+     * @param \WC_Order $order woocommerce order.
+     * @return Gateway|null
+     */
+    private function fetchOrderGateway($order): ?Gateway
+    {
+        $orderGatewayId = (int)$order->get_meta('payrexx_gateway_id', true);
+        if ($orderGatewayId <= 0) {
+            return null;
+        }
+
+        try {
+            return $this->payrexx_api_service->getPayrexxGateway($orderGatewayId);
+        } catch (Exception $e) {
+            return null;
+        }
+    }
+
+    /**
+     * @param Gateway $gateway payrexx gateway.
+     * @param Transaction $transaction fetched transaction.
+     * @return bool
+     */
+    private function isTransactionOfGateway(Gateway $gateway, Transaction $transaction): bool
+    {
+        foreach ($gateway->getInvoices() ?? [] as $invoice) {
+            foreach ($invoice['transactions'] ?? [] as $gatewayTransaction) {
+                if ((int)($gatewayTransaction['id'] ?? 0) === (int)$transaction->getId()) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
